@@ -104,52 +104,31 @@ Block mode differs from approve mode in two ways that matter:
 - **It holds under yolo mode.** `--yolo` / `/yolo` bypasses approval prompts (including this plugin's approve mode), but a `block` directive never reaches the approval machinery — there is nothing to bypass.
 - **It works on older runtimes.** Hermes builds that predate the `approve` action (see the runtime requirement above) still honor `block`, so block mode functions even where approve mode silently doesn't.
 
-Ways to set it, from least to most persistent:
+#### Recommended: the profile's `.env`, then restart
 
-#### macOS / Linux
-
-The `VAR=value command` syntax (env var prefix before the command) sets the variable for that single process only — it doesn't pollute the shell afterward.
+Put the setting in the profile's `.env` and restart whatever runs that profile's agent (its gateway; with a Docker or Desktop backend, the dashboard too):
 
 ```bash
-# one run only (shell env prefix — before the command, not after)
-DELEGATION_GATE_MODE=block hermes -p batch-profile
-
-# yolo run with delegation still locked down: yolo skips every approval
-# prompt, but block never reaches the approval machinery, so the agent
-# runs unattended EXCEPT it cannot delegate
-DELEGATION_GATE_MODE=block hermes -p batch-profile --yolo
-
-# per profile, persistent: add to the profile's .env file
+# macOS / Linux
 echo 'DELEGATION_GATE_MODE=block' >> <hermes home>/profiles/batch-profile/.env
-
-# machine-wide: export from your shell profile (rarely what you want)
 ```
-
-#### Windows
-
-The `VAR=value command` syntax does **not** work in cmd.exe or PowerShell — Windows shells don't support prepending an env var assignment to a command. The closest one-liners set the variable in the current shell, which means it lingers for that session (not truly one-run-only):
-
-**PowerShell** (sets it for the current shell session; it persists after the command finishes):
 
 ```powershell
-$env:DELEGATION_GATE_MODE='block'; hermes -p batch-profile
-```
-
-**cmd.exe** (same caveat — `set` persists for the shell session):
-
-```cmd
-set DELEGATION_GATE_MODE=block && hermes -p batch-profile
-```
-
-If you need a true one-run-only setting on Windows, use the `.env` route instead — it scopes the variable to the profile without polluting any shell session:
-
-```powershell
+# Windows (PowerShell)
 Add-Content <hermes home>\profiles\batch-profile\.env 'DELEGATION_GATE_MODE=block'
 ```
+
+This works everywhere, including a gateway that serves several profiles. To go back to prompting, remove the line and restart again. A restart is required both ways, because the mode is fixed once it has been read (see below).
+
+#### Why not a shell variable?
+
+`DELEGATION_GATE_MODE=block hermes -p <profile>` usually has no effect. The variable reaches only the process you start, but the agent normally runs in the gateway serving that profile, and the gateway was started without it. That includes one-shot runs such as `hermes chat -q`, which attach to a running gateway too. You get the normal approval prompt, and no new `mode=` line appears in the log. Use the profile's `.env`.
 
 The mode is read **on the first delegation attempt for each profile**, and then fixed for the life of the process (mirroring how Hermes freezes yolo mode): it's a policy set by whoever launched the process, not something a session can flip. The plugin reads it through Hermes's profile-aware `agent.secret_scope.get_secret()`, so on a gateway that serves several profiles (Desktop sessions, `gateway.multiplex_profiles`) each profile gets the value from its own `.env`, even though that `.env` never reaches the process environment. The plugin never opens `.env` itself. If Hermes can't tell which profile a call belongs to, that call is blocked (fail closed) and the mode is read again on the next one. On Hermes before v0.21.6, which has no profile scopes, it reads the process environment. One gateway serving several profiles keeps a separate mode for each. Changing it takes a gateway restart (and, on a Docker/Desktop backend, a dashboard restart too). The chosen mode and where it came from are logged once per profile: `[delegation-gate] mode=block (set; profile /path/to/profile; ...)`. Unset or `approve` = prompt; any unrecognized value logs a warning and falls back to `block`, so a typo on an unattended profile fails safe rather than open.
 
 Suggested fleet pattern: approve mode (default) on interactive profiles, `block` in the `.env` of cron/unattended/yolo profiles.
+
+To check which mode a profile is really using, look for the `[delegation-gate] mode=` line in that profile's `logs/agent.log` after its first delegation attempt.
 
 ## Companion cost controls
 
@@ -186,6 +165,7 @@ hermes plugins validate .
 
 ## Changelog
 
+- **1.3.3** (2026-11-22): docs only. The profile `.env` plus a restart is now the only documented way to set block mode. The shell-prefix and PowerShell/cmd examples are removed: the variable never reaches the gateway that runs the agent, so `DELEGATION_GATE_MODE=block hermes -p <profile>` (and `hermes chat -q`) still prompted when tested on v0.23.0. No code change.
 - **1.3.2** (2026-11-22): read the mode through Hermes's `get_secret()` instead of opening the profile's `.env` file (plugin catalog rule 11). Same behavior on multiplexed gateways; a call Hermes can't attribute to a profile is blocked rather than guessed. Removed debug logging of goal text. Tests use a stand-in for Hermes's profile scope, plus a check that a `.env` file the plugin could read has no effect.
 - **1.3.1** (2026-11-11): fix block mode set in the profile's `.env`, which was ignored on Hermes v0.23 so the gate kept prompting. Two causes: the mode was read at import, before Hermes loads `.env`; and a gateway serving the profile (Desktop sessions, multiplexed profiles) never loads that profile's `.env` into the environment at all. The mode is now read on the first gated call, from the environment *and* the profile's `.env` file (`block` in either wins), and kept per profile. Tests for the load order, the `.env` file, and multi-profile gateways.
 - **1.3.0** (2026-11-08): `list` / `steer` / `stop` control actions pass through ungated; manifest uses `provides_hooks` (fixes `hermes plugins validate` on current Hermes) and declares `requires_hermes: ">=0.18.2"`; unit tests.
