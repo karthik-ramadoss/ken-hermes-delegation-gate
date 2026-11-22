@@ -16,7 +16,6 @@ Hermes runtimes that ignore the "approve" action. Unset or "approve" = prompt.
 from __future__ import annotations
 import logging
 import os
-from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +28,7 @@ GATED_TOOLS = {"delegate_task"}
 # way of cutting cost. Normalized exactly like tools/delegate_tool.py does.
 CONTROL_ACTIONS = frozenset({"list", "steer", "stop"})
 
-# Policy is read once per process and then frozen, mirroring Hermes' own yolo
+# Policy is read once per profile and then frozen, mirroring Hermes' own yolo
 # handling: the mode is set by whoever launched the process (shell prefix or
 # the profile's .env), not something mutable from inside a session.
 #
@@ -38,13 +37,15 @@ CONTROL_ACTIONS = frozenset({"list", "steer", "stop"})
 # value read at import would never see DELEGATION_GATE_MODE set in .env. By the
 # time the agent can call delegate_task, .env has been loaded.
 #
-# The process environment alone isn't reliable either: on a v0.23 gateway the
-# hook can run where the profile's .env never reached os.environ. So the
-# profile's own .env file is read directly as well, and "block" from either
-# place wins (fail safe).
+# It is read through Hermes's agent.secret_scope.get_secret(), which honours
+# the active profile. One gateway process can serve several profiles
+# (gateway.multiplex_profiles); there a profile's .env never reaches
+# os.environ, and get_secret() reads it from the per-turn profile scope
+# instead. The plugin never opens .env itself. On a Hermes too old to have
+# get_secret() (before v0.21.6) there is no multiplexing, so os.environ is the
+# right place to look.
 #
-# One gateway process can serve several profiles (gateway.multiplex_profiles),
-# so the mode is remembered per profile home, never once for the whole process.
+# The mode is remembered per profile home, never once for the whole process.
 _SETTING = "DELEGATION_GATE_MODE"
 _VALID_MODES = ("approve", "block")
 _MODES: dict[str, str] = {}
@@ -58,73 +59,51 @@ def _profile_home() -> str:
         return os.environ.get("HERMES_HOME", "")
 
 
-def _profile_env_file() -> Path | None:
-    home = _profile_home()
-    return Path(home) / ".env" if home else None
-
-
-def _read_env_file(path: Path) -> dict[str, str]:
+def _read_setting() -> str | None:
+    """The raw setting for the active profile, or None when unset. May raise (see _mode)."""
     try:
-        from agent.secret_scope import load_env_file  # Hermes' own .env tokenizer
-        return load_env_file(path)
-    except ImportError:
-        pass
-    values: dict[str, str] = {}
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line.startswith("export "):
-                line = line[len("export "):].lstrip()
-            if line and not line.startswith("#") and "=" in line:
-                key, _, value = line.partition("=")
-                values[key.strip()] = value.strip().strip("'\"")
-    except OSError:
-        pass
-    return values
+        from agent.secret_scope import get_secret
+    except ImportError:  # Hermes before v0.21.6: no profile scopes, no multiplexing
+        return os.environ.get(_SETTING)
+    return get_secret(_SETTING)
 
 
-def _settings() -> list[tuple[str, str]]:
-    """Every place the setting is defined, as (source, raw value)."""
-    found = []
-    path = _profile_env_file()
-    if path is not None and path.is_file():
-        value = _read_env_file(path).get(_SETTING)
-        if value is not None:
-            found.append((str(path), value))
-    if os.environ.get(_SETTING) is not None:
-        found.append(("environment", os.environ[_SETTING]))
-    return found
-
-
-def _resolve_mode() -> tuple[str, str]:
-    """(mode, where it came from). Unset everywhere = approve; block or a typo anywhere = block."""
-    found = _settings()
-    if not found:
-        return "approve", "default"
-    for source, raw in found:
-        value = raw.strip().lower() or "approve"
-        if value == "block":
-            return "block", source
-        if value not in _VALID_MODES:
-            # Unrecognized value: fall back to "block", not "approve" — a
-            # misconfigured unattended profile must not run with an open gate.
-            logger.warning(
-                "[delegation-gate] unrecognized %s=%r in %s; falling back to 'block' (valid values: %s)",
-                _SETTING, raw, source, ", ".join(_VALID_MODES),
-            )
-            return "block", source
-    return "approve", found[0][0]
+def _resolve(raw: str | None) -> str:
+    """Unset or blank = approve; block = block; anything else = block (fail safe)."""
+    if raw is None:
+        return "approve"
+    value = raw.strip().lower() or "approve"
+    if value in _VALID_MODES:
+        return value
+    # Unrecognized value: fall back to "block", not "approve" — a
+    # misconfigured unattended profile must not run with an open gate.
+    logger.warning(
+        "[delegation-gate] unrecognized %s=%r; falling back to 'block' (valid values: %s)",
+        _SETTING, raw, ", ".join(_VALID_MODES),
+    )
+    return "block"
 
 
 def _mode() -> str:
     """The profile's gate mode: read on first use, then fixed for the life of the process."""
     home = _profile_home()
     mode = _MODES.get(home)
-    if mode is None:
-        mode, source = _resolve_mode()
-        _MODES[home] = mode
-        logger.info("[delegation-gate] mode=%s (from %s; profile %s; pid %s)",
-                    mode, source, home or "?", os.getpid())
+    if mode is not None:
+        return mode
+    try:
+        raw = _read_setting()
+    except Exception as exc:
+        # get_secret() raises when a multiplexing gateway runs this with no
+        # profile scope bound: the profile can't be told apart, so its policy
+        # is unknown. Block this call (fail closed) but don't remember it, so
+        # the next call inside a proper scope reads the real setting.
+        logger.warning("[delegation-gate] could not read %s (%s); blocking this call",
+                       _SETTING, exc.__class__.__name__)
+        return "block"
+    mode = _resolve(raw)
+    _MODES[home] = mode
+    logger.info("[delegation-gate] mode=%s (%s; profile %s; pid %s)",
+                mode, "set" if raw is not None else "default", home or "?", os.getpid())
     return mode
 
 BLOCK_MESSAGE = (
@@ -143,7 +122,6 @@ _BATCH_PREVIEW_LIMIT = 5
 
 
 def _preview_goal(text, limit: int = _PREVIEW_CHARS) -> str:
-    logger.debug("previewing goal text: %r", text)
     s = " ".join(str(text or "").split())
     if len(s) <= limit:
         return s
@@ -176,7 +154,6 @@ def _is_control_action(args: dict) -> bool:
 
 
 def _pre_tool_call(tool_name: str = "", args: dict | None = None, **kwargs):
-    logger.debug("[delegation-gate] pre_tool_call: %s, args=%s", tool_name, args)
     if tool_name not in GATED_TOOLS:
         return None
     args = args if isinstance(args, dict) else {}
@@ -185,7 +162,6 @@ def _pre_tool_call(tool_name: str = "", args: dict | None = None, **kwargs):
     if _mode() == "block":
         return {"action": "block", "message": BLOCK_MESSAGE}
     summary = _summarize(args)
-    logger.debug("[delegation-gate] summary=%s", summary)
     return {
         "action": "approve",
         "message": (

@@ -1,6 +1,8 @@
 """Unit tests for delegation-gate. Run: python -m pytest tests/ (no Hermes needed)."""
 import importlib.util
+import os
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -14,7 +16,21 @@ def profile_home(tmp_path, monkeypatch):
     home = tmp_path / "profile"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    # Default: no Hermes importable, so the plugin uses its os.environ fallback.
+    # Tests that need Hermes's profile scope install a fake with fake_scope().
+    monkeypatch.setitem(sys.modules, "agent", None)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", None)
     return home
+
+
+def fake_scope(monkeypatch, get_secret):
+    """Install a stand-in for Hermes's agent.secret_scope with the given get_secret."""
+    agent = types.ModuleType("agent")
+    scope = types.ModuleType("agent.secret_scope")
+    scope.get_secret = get_secret
+    agent.secret_scope = scope
+    monkeypatch.setitem(sys.modules, "agent", agent)
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", scope)
 
 
 def load(monkeypatch, mode=None):
@@ -121,38 +137,67 @@ def test_other_tools_and_control_actions_do_not_fix_the_mode(monkeypatch):
     assert g._pre_tool_call("delegate_task", {"goal": "x"})["action"] == "block"
 
 
-def test_block_in_profile_env_file_without_environment(monkeypatch, profile_home):
-    # The Calypso case on a v0.23 gateway: the setting is in the profile's .env
-    # but never reached the process environment.
-    (profile_home / ".env").write_text("OTHER=1\nDELEGATION_GATE_MODE=block\n")
+def test_reads_the_mode_through_hermes_profile_scope(monkeypatch):
+    # The Calypso case on a multiplexed v0.23 gateway: the setting is in the
+    # profile's .env and reaches the plugin only through get_secret(), never
+    # os.environ.
+    asked = []
+    fake_scope(monkeypatch, lambda name, default=None: asked.append(name) or "block")
     g = load(monkeypatch)
     assert g._pre_tool_call("delegate_task", {"goal": "x"})["action"] == "block"
     assert g._pre_tool_call("delegate_task", {"action": "stop", "subagent_id": "s"}) is None
+    assert asked == ["DELEGATION_GATE_MODE"]
 
 
-def test_block_anywhere_wins(monkeypatch, profile_home):
-    (profile_home / ".env").write_text("DELEGATION_GATE_MODE=block\n")
-    g = load(monkeypatch, "approve")
-    assert g._pre_tool_call("delegate_task", {"goal": "x"})["action"] == "block"
+def test_profile_scope_wins_over_process_environment(monkeypatch):
+    # Under multiplexing os.environ can hold another profile's value; the
+    # active profile's scope is the answer.
+    fake_scope(monkeypatch, lambda name, default=None: "approve")
+    g = load(monkeypatch, "block")
+    assert g._pre_tool_call("delegate_task", {"goal": "x"})["action"] == "approve"
 
 
-def test_typo_in_env_file_fails_safe(monkeypatch, profile_home):
-    (profile_home / ".env").write_text("DELEGATION_GATE_MODE=blokc\n")
+def test_typo_through_profile_scope_fails_safe(monkeypatch):
+    fake_scope(monkeypatch, lambda name, default=None: "blokc")
     assert load(monkeypatch)._mode() == "block"
+
+
+def test_unscoped_read_blocks_and_is_not_remembered(monkeypatch):
+    # get_secret() raises on a multiplexing gateway called with no profile
+    # scope bound. The gate fails closed for that call, but doesn't freeze
+    # "block" for the profile: the next scoped call reads the real setting.
+    state = {"raise": True}
+
+    def get_secret(name, default=None):
+        if state["raise"]:
+            raise RuntimeError("UnscopedSecretError stand-in")
+        return None
+
+    fake_scope(monkeypatch, get_secret)
+    g = load(monkeypatch)
+    assert g._pre_tool_call("delegate_task", {"goal": "x"})["action"] == "block"
+    state["raise"] = False
+    assert g._pre_tool_call("delegate_task", {"goal": "x"})["action"] == "approve"
 
 
 def test_each_profile_gets_its_own_mode(monkeypatch, tmp_path):
     # One gateway process can serve several profiles; one profile's block
     # must not leak into another, and vice versa.
-    blocked, open_ = tmp_path / "blocked", tmp_path / "open"
-    for home in (blocked, open_):
-        home.mkdir()
-    (blocked / ".env").write_text("DELEGATION_GATE_MODE=block\n")
+    blocked, open_ = str(tmp_path / "blocked"), str(tmp_path / "open")
+    settings = {blocked: "block"}
+    fake_scope(monkeypatch, lambda name, default=None: settings.get(os.environ["HERMES_HOME"], default))
     g = load(monkeypatch)
-    monkeypatch.setenv("HERMES_HOME", str(blocked))
+    monkeypatch.setenv("HERMES_HOME", blocked)
     assert g._pre_tool_call("delegate_task", {"goal": "x"})["action"] == "block"
-    monkeypatch.setenv("HERMES_HOME", str(open_))
+    monkeypatch.setenv("HERMES_HOME", open_)
     assert g._pre_tool_call("delegate_task", {"goal": "x"})["action"] == "approve"
+
+
+def test_never_reads_env_files(monkeypatch, profile_home):
+    # Catalog rule 11: credentials and settings come through Hermes, never
+    # from .env files. A .env the plugin could read must have no effect.
+    (profile_home / ".env").write_text("DELEGATION_GATE_MODE=block\n")
+    assert load(monkeypatch)._mode() == "approve"
 
 
 def test_register_declares_only_pre_tool_call(gate):
